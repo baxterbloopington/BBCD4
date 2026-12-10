@@ -1,7 +1,7 @@
 import Foundation
 
-private enum AppVersion {
-    static let releaseVersion = "5.1"
+enum AppVersion {
+    static let releaseVersion = "5.2"
     static let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? releaseVersion
 }
 

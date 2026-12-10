@@ -450,7 +450,8 @@ struct SettingsView: View {
                         .padding(.top, 8)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, SettingsLayout.horizontalInset)
+                .padding(.top, ControlMetrics.windowTopInset)
+                .padding(.bottom, SettingsLayout.horizontalInset)
                 .padding(.horizontal, SettingsLayout.horizontalInset)
                 .padding(.trailing, settingsNeedsScrollbar ? -SettingsLayout.scrollbarReserve : 0)
 
@@ -505,7 +506,7 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.1"
+        AppVersion.current
     }
 
     private func chooseDownloadFolder() {
@@ -975,7 +976,7 @@ private struct StartTimeManagementView: View {
                 Spacer()
             }
             .padding(.horizontal, 24)
-            .padding(.top, 16)
+            .padding(.top, ControlMetrics.windowTopInset)
             .padding(.bottom, 4)
 
             List(selection: $selectedTime) {

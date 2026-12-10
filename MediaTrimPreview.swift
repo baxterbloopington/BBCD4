@@ -38,24 +38,54 @@ enum MediaFrameCapture {
     }
 
     @concurrent
-    static func imageData(source: URL, time: Double) async throws -> Data {
+    static func imageData(source: URL, time: Double, maximumWidth: Int? = nil) async throws -> Data {
         try Task.checkCancellation()
         guard source.isFileURL, time.isFinite, time >= 0, time <= FrameTimecode.maximumTime else {
             throw CaptureError.unavailable
         }
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bbcd4-frame-\(UUID())", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder = TemporaryMediaFiles.shared.directoryURL(prefix: "bbcd4-frame-")
+        try TemporaryMediaFiles.shared.createDirectory(at: folder)
         defer { try? FileManager.default.removeItem(at: folder) }
         let image = folder.appendingPathComponent("frame.png")
         let timestamp = String(format: "%.9f", locale: Locale(identifier: "en_US_POSIX"), max(0, time - 0.000_001))
+        let scale = maximumWidth.map { "scale=min(\(max(1, $0))\\,iw*sar):-1,setsar=1" } ?? "scale=iw*sar:ih,setsar=1"
+        // A short transport-stream segment may have only one independently decodable frame.
+        // Decode from its start before selecting the frame, rather than seeking past that frame.
+        let inputArguments = source.pathExtension.lowercased() == "ts"
+            ? ["-i", source.path, "-ss", timestamp]
+            : ["-ss", timestamp, "-accurate_seek", "-i", source.path]
         try await MediaProcess.run(executable: MediaProcess.ffmpegExecutable(), arguments:
-            ["-v", "error", "-nostdin", "-ss", timestamp, "-accurate_seek", "-i", source.path,
-             "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn", "-vf", "scale=iw*sar:ih,setsar=1",
+            ["-v", "error", "-nostdin"] + inputArguments +
+            ["-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn", "-vf", scale,
              "-c:v", "png", "-threads", "1", "-update", "1", image.path])
         try Task.checkCancellation()
         guard let imageSource = CGImageSourceCreateWithURL(image as CFURL, nil),
               CGImageSourceCreateImageAtIndex(imageSource, 0, nil) != nil else { throw CaptureError.invalidImage }
         return try Data(contentsOf: image)
+    }
+
+    @concurrent
+    static func thumbnailData(source: URL, time: Double) async throws -> Data {
+        try Task.checkCancellation()
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: source))
+        generator.maximumSize = CGSize(width: 320, height: 180)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 1, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
+        do {
+            let result = try await generator.image(at: CMTime(seconds: max(0, time), preferredTimescale: 600_000))
+            try Task.checkCancellation()
+            let data = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else {
+                throw CaptureError.invalidImage
+            }
+            CGImageDestinationAddImage(destination, result.image, nil)
+            guard CGImageDestinationFinalize(destination) else { throw CaptureError.invalidImage }
+            return data as Data
+        } catch is CancellationError { throw CancellationError() } catch {
+            try Task.checkCancellation()
+            return try await imageData(source: source, time: time, maximumWidth: 320)
+        }
     }
 
     @concurrent
@@ -226,25 +256,30 @@ struct MediaTrimWheelMotion {
 
 struct MediaTrimPreviewSource: Sendable {
     let url: URL
+    let duration: Double
     private let temporaryDirectory: URL?
 
     static func prepare(source: URL, temporaryRoot: URL = FileManager.default.temporaryDirectory) async throws -> Self {
         try Task.checkCancellation()
-        let asset = AVURLAsset(url: source)
+        let asset = AVURLAsset(url: source, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let originalDuration = try await asset.load(.duration).seconds
         let tracks = try await asset.loadTracks(withMediaType: .video)
-        var hasInBandHEVC = false
-        for track in tracks {
-            let formats = try await track.load(.formatDescriptions)
-            hasInBandHEVC = hasInBandHEVC || formats.contains { CMFormatDescriptionGetMediaSubType($0) == 0x68657631 }
-        }
-        guard hasInBandHEVC else {
+        let formats = try await tracks.first?.load(.formatDescriptions) ?? []
+        let conversion = formats.lazy.compactMap { format -> (filter: String, tag: String)? in
+            switch CMFormatDescriptionGetMediaSubType(format) {
+            case 0x68657631: return ("hevc_mp4toannexb,extract_extradata", "hvc1")
+            case 0x61766333: return ("h264_mp4toannexb,extract_extradata", "avc1")
+            default: return nil
+            }
+        }.first
+        guard let conversion else {
             guard try await asset.load(.isPlayable) else { throw MediaTrimError.previewUnavailable }
             try Task.checkCancellation()
-            return Self(url: source, temporaryDirectory: nil)
+            return Self(url: source, duration: originalDuration, temporaryDirectory: nil)
         }
 
-        let directory = temporaryRoot.appendingPathComponent("bbcd4-trim-preview-\(UUID())", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let directory = TemporaryMediaFiles.shared.directoryURL(prefix: "bbcd4-trim-preview-", in: temporaryRoot)
+        try TemporaryMediaFiles.shared.createDirectory(at: directory)
         var prepared = false
         defer { if !prepared { try? FileManager.default.removeItem(at: directory) } }
         let preview = directory.appendingPathComponent("preview.mp4")
@@ -252,18 +287,46 @@ struct MediaTrimPreviewSource: Sendable {
         try await MediaProcess.run(executable: MediaProcess.ffmpegExecutable(), arguments: [
             "-nostdin", "-v", "error", "-i", source.path,
             "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
-            "-bsf:v", "hevc_mp4toannexb,extract_extradata", "-tag:v", "hvc1",
+            "-bsf:v", conversion.filter, "-tag:v", conversion.tag,
             "-movflags", "+faststart", preview.path
         ])
         try Task.checkCancellation()
-        let compatible = AVURLAsset(url: preview)
-        let originalDuration = try await asset.load(.duration).seconds
+        let compatible = AVURLAsset(url: preview, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let previewDuration = try await compatible.load(.duration).seconds
-        guard try await compatible.load(.isPlayable), originalDuration.isFinite, previewDuration.isFinite,
-              abs(originalDuration - previewDuration) <= 0.001 else { throw MediaTrimError.previewUnavailable }
+        let durationTolerance: Double
+        if let track = tracks.first {
+            durationTolerance = max(0.001, await MediaTrimTiming.frameDuration(asset: asset, track: track)) + 0.000_001
+        } else { durationTolerance = 0.001 }
+        guard try await compatible.load(.isPlayable), originalDuration.isFinite, originalDuration > 0,
+              previewDuration.isFinite else { throw MediaTrimError.previewUnavailable }
+        if previewDuration - originalDuration > durationTolerance {
+            guard try await presentationRangesMatch(original: asset, preview: compatible, tolerance: durationTolerance) else {
+                throw MediaTrimError.previewUnavailable
+            }
+        }
+        guard previewDuration + durationTolerance >= originalDuration else {
+            throw MediaTrimError.previewUnavailable
+        }
         try Task.checkCancellation()
         prepared = true
-        return Self(url: preview, temporaryDirectory: directory)
+        return Self(url: preview, duration: originalDuration, temporaryDirectory: directory)
+    }
+
+    private static func presentationRangesMatch(original: AVAsset, preview: AVAsset, tolerance: Double) async throws -> Bool {
+        for type in [AVMediaType.video, .audio] {
+            let originals = try await original.loadTracks(withMediaType: type)
+            let previews = try await preview.loadTracks(withMediaType: type)
+            guard originals.count == previews.count else { return false }
+            for (source, converted) in zip(originals, previews) {
+                let expected = try await source.load(.timeRange)
+                let actual = try await converted.load(.timeRange)
+                guard expected.start.seconds.isFinite, actual.start.seconds.isFinite,
+                      expected.end.seconds.isFinite, actual.end.seconds.isFinite,
+                      abs(expected.start.seconds - actual.start.seconds) <= tolerance,
+                      actual.end.seconds >= expected.end.seconds - tolerance else { return false }
+            }
+        }
+        return true
     }
 
     func removeTemporaryFiles() {

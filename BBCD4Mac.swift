@@ -6,6 +6,10 @@ import UniformTypeIdentifiers
 import UserNotifications
 
 enum AppResources {
+    static var isAppBundle: Bool {
+        Bundle.main.bundleURL.pathExtension.lowercased() == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
     static func url(forResource name: String, withExtension fileExtension: String) -> URL? {
         let bundledResource = Bundle.main.resourceURL?
             .appendingPathComponent("BBCD4Mac_BBCD4Mac.bundle", isDirectory: true)
@@ -47,7 +51,7 @@ enum AppAppearance: String, CaseIterable, Hashable {
 @main
 struct BBCD4Mac {
     static func main() {
-        let isAppBundle = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+        let isAppBundle = AppResources.isAppBundle
 
         if isAppBundle,
            let bundleIdentifier = Bundle.main.bundleIdentifier,
@@ -59,20 +63,21 @@ struct BBCD4Mac {
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
-        let showInFinderAction = UNNotificationAction(
-            identifier: DownloadNotificationAction.showInFinderIdentifier,
-            title: "Show in Finder",
-            options: []
-        )
-        let completionCategory = UNNotificationCategory(
-            identifier: DownloadNotificationAction.completionCategoryIdentifier,
-            actions: [showInFinderAction],
-            intentIdentifiers: [],
-            options: []
-        )
-        UNUserNotificationCenter.current().setNotificationCategories([completionCategory])
         if isAppBundle {
-            UNUserNotificationCenter.current().delegate = delegate
+            let showInFinderAction = UNNotificationAction(
+                identifier: DownloadNotificationAction.showInFinderIdentifier,
+                title: "Show in Finder",
+                options: []
+            )
+            let completionCategory = UNNotificationCategory(
+                identifier: DownloadNotificationAction.completionCategoryIdentifier,
+                actions: [showInFinderAction],
+                intentIdentifiers: [],
+                options: []
+            )
+            let center = UNUserNotificationCenter.current()
+            center.setNotificationCategories([completionCategory])
+            center.delegate = delegate
         }
         app.setActivationPolicy(.regular)
         app.run()
@@ -208,8 +213,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let downloadController = DownloadController()
     private lazy var menuController = AppMenuController(downloadController: downloadController)
     private var mediaImportTask: Task<Void, Never>?
+    private var startupCleanupTask: Task<Void, Never>?
+    private var quitTask: Task<Void, Never>?
+    private var quitTimeoutTask: Task<Void, Never>?
+    private var isTerminating = false
+    private var hasRepliedToTermination = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let temporaryMedia = TemporaryMediaFiles.shared
+        let includeUnleasedPreviews = TemporaryMediaFiles.canCleanUnleasedPreviews
+        startupCleanupTask = Task {
+            _ = await temporaryMedia.removeAbandonedSessions(includeUnleasedPreviews: includeUnleasedPreviews)
+        }
         DistributedNotificationCenter.default().addObserver(
             self,
             selector: #selector(activateExistingApp),
@@ -264,7 +279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func openMedia() {
-        guard mediaImportTask == nil else { return }
+        guard !isTerminating, mediaImportTask == nil else { return }
         let panel = NSOpenPanel()
         panel.title = "Open media to edit or encode"
         panel.prompt = "Open"
@@ -281,6 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 do { _ = try await downloadController.openLocalMedia(url) }
                 catch is CancellationError { return }
                 catch {
+                    guard !Task.isCancelled else { return }
                     let alert = NSAlert()
                     alert.messageText = "Couldn’t open media"
                     alert.informativeText = "\(url.lastPathComponent)\n\n\(error.localizedDescription)"
@@ -307,10 +323,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminating else { return .terminateLater }
         guard confirmBeforeQuitting() else { return .terminateCancel }
-        downloadController.prepareToQuit()
-        mediaImportTask?.cancel()
-        return .terminateNow
+        isTerminating = true
+        var work = downloadController.prepareToQuit()
+        if downloadController.isDownloading { downloadController.cancelCurrentDownload() }
+        if let mediaImportTask { mediaImportTask.cancel(); work.append(mediaImportTask) }
+        if let startupCleanupTask { work.append(startupCleanupTask) }
+        quitTask = Task { [weak self] in
+            await TemporaryMediaFiles.shared.shutdown(waitingFor: work)
+            self?.finishTermination()
+        }
+        // Unstructured timeout: a worker that ignores cancellation must not prevent quitting.
+        quitTimeoutTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            self?.finishTermination()
+        }
+        return .terminateLater
+    }
+
+    private func finishTermination() {
+        guard !hasRepliedToTermination else { return }
+        hasRepliedToTermination = true
+        quitTimeoutTask?.cancel()
+        NSApp.reply(toApplicationShouldTerminate: true)
     }
 
     private func confirmBeforeQuitting() -> Bool {
@@ -334,8 +370,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.addButton(withTitle: "Quit").hasDestructiveAction = downloadController.isDownloading || editorWarning != nil
 
         guard alert.runModal() == .alertSecondButtonReturn else { return false }
-        downloadController.prepareToQuit()
-        if downloadController.isDownloading { downloadController.cancelCurrentDownload() }
         return true
     }
 }
@@ -380,7 +414,8 @@ final class DockDownloadProgress {
     private var isVisible = false
 
     func show(progress: Double) {
-        let dockTile = NSApp.dockTile
+        guard let app = NSApp else { return }
+        let dockTile = app.dockTile
 
         if !isVisible {
             progressView.frame = NSRect(origin: .zero, size: dockTile.size)
@@ -395,8 +430,10 @@ final class DockDownloadProgress {
     func hide() {
         guard isVisible else { return }
 
-        NSApp.dockTile.contentView = nil
-        NSApp.dockTile.display()
+        if let app = NSApp {
+            app.dockTile.contentView = nil
+            app.dockTile.display()
+        }
         isVisible = false
     }
 }
@@ -448,21 +485,7 @@ private final class DockDownloadProgressView: NSView {
 @MainActor
 private final class MainInputWindow: NSWindow {
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .leftMouseDown, let contentView {
-            let point = contentView.convert(event.locationInWindow, from: nil)
-            var hit = contentView.hitTest(point)
-            var clickedTextInput = false
-            while let view = hit {
-                if view is NSTextField || view is NSTextView {
-                    clickedTextInput = true
-                    break
-                }
-                hit = view.superview
-            }
-            let editingField = (firstResponder as? NSTextView)?.delegate as? FocusTrackingTextField
-            let clickedEditingAccessory = editingField?.containsEditingAccessory(at: event.locationInWindow) == true
-            if !clickedTextInput && !clickedEditingAccessory { makeFirstResponder(nil) }
-        }
+        clearTextFocusIfClickedOutside(event)
         super.sendEvent(event)
     }
 }

@@ -66,7 +66,7 @@ struct DownloadPresetsView: View {
                 Spacer()
             }
             .padding(.horizontal, 24)
-            .padding(.top, 16)
+            .padding(.top, ControlMetrics.windowTopInset)
             .padding(.bottom, 4)
             List(selection: $selection) {
                 ForEach(store.presets) { preset in

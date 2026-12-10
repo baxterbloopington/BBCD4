@@ -124,10 +124,10 @@ enum MediaTrimError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidRange: "Invalid time range."
-        case .emptySelection: "The cuts remove the entire selection. Remove a cut or extend the trim range before saving."
-        case .unfinishedCut: "Move the playhead to the cut's other end and click the scissors again, or cancel the cut."
-        case .cutsRequireEncoding: "Video cuts require Encode and save. Remove all cuts to save video without encoding."
-        case .audioSectionTooShort: "A retained audio section is too short to copy without encoding. Use Encode and save for precise cuts."
+        case .emptySelection: "The cuts made mean there is nothing to save."
+        case .unfinishedCut: "There is an unfinished cut."
+        case .cutsRequireEncoding: "Cuts require encoding to save."
+        case .audioSectionTooShort: "Audio selection is too short to save without encoding."
         case .sourceChanged: "The media changed while saving. Your file was not overwritten. Reopen it before trying again."
         case .noMedia: "This file does not contain a playable video or audio track. The original download has been kept."
         case .unsupported: "This media cannot be trimmed without re-encoding. The original download has been kept."

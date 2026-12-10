@@ -40,15 +40,28 @@ final class MediaTrimModel: ObservableObject {
     private var playbackEndObserver: NSObjectProtocol?
     private var itemObservation: NSKeyValueObservation?
     private var previewSource: MediaTrimPreviewSource?
-    private var saveTask: Task<Void, Never>?
-    private var frameCaptureTask: Task<Void, Never>?
+    private var shutdownID: UUID?
+    private var cleanupTask: Task<Void, Never>?
+    private var loadTask: Task<Void, Never>? {
+        didSet { if let loadTask { TemporaryMediaFiles.shared.trackCleanup(loadTask) } }
+    }
+    private var saveTask: Task<Void, Never>? {
+        didSet { if let saveTask { TemporaryMediaFiles.shared.trackCleanup(saveTask) } }
+    }
+    private var frameCaptureTask: Task<Void, Never>? {
+        didSet { if let frameCaptureTask { TemporaryMediaFiles.shared.trackCleanup(frameCaptureTask) } }
+    }
     private var frameCaptureMessageTask: Task<Void, Never>?
     private var lastFrameCaptureError: String?
     private var wheelFinishTask: Task<Void, Never>?
     private var handleDragTask: Task<Void, Never>?
     private var handleDrag: MediaTrimHandleDrag?
-    private var waveformTask: Task<Void, Never>?
-    private var waveformDetailTask: Task<Void, Never>?
+    private var waveformTask: Task<Void, Never>? {
+        didSet { if let waveformTask { TemporaryMediaFiles.shared.trackCleanup(waveformTask) } }
+    }
+    private var waveformDetailTask: Task<Void, Never>? {
+        didSet { if let waveformDetailTask { TemporaryMediaFiles.shared.trackCleanup(waveformDetailTask) } }
+    }
     private var wheelMotion = MediaTrimWheelMotion()
     private(set) var isWheelScrolling = false
     private var isStopped = false
@@ -124,6 +137,9 @@ final class MediaTrimModel: ObservableObject {
         isAudioOnly = source.pathExtension.lowercased() == "m4a"
         if isAudioOnly { frameDuration = 0.001; startText = "00:00:00.000"; endText = "00:00:00.000" }
         player.automaticallyWaitsToMinimizeStalling = false
+        shutdownID = TemporaryMediaFiles.shared.registerShutdownAction { [weak self] in
+            await self?.stopAndWait()
+        }
     }
 
     var timelineRange: MediaTrimSelection {
@@ -296,12 +312,22 @@ final class MediaTrimModel: ObservableObject {
     }
 
     func load() async {
+        guard !isStopped, loadTask == nil else { return }
+        let task = Task { await preparePreview() }
+        loadTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: { task.cancel() }
+        loadTask = nil
+    }
+
+    private func preparePreview() async {
         do {
             let prepared = try await MediaTrimPreviewSource.prepare(source: source)
             guard !isStopped, !Task.isCancelled else { prepared.removeTemporaryFiles(); return }
             previewSource = prepared
             let asset = AVURLAsset(url: prepared.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-            let duration = try await asset.load(.duration).seconds
+            let duration = prepared.duration
             let tracks = try await asset.loadTracks(withMediaType: .video)
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
             guard duration.isFinite, duration > 0, duration <= FrameTimecode.maximumTime,
@@ -316,12 +342,19 @@ final class MediaTrimModel: ObservableObject {
             selection = MediaTrimSelection(start: 0, end: duration)
             syncFields()
             let item = AVPlayerItem(asset: asset)
+            item.forwardPlaybackEndTime = CMTime(seconds: duration, preferredTimescale: 600_000)
             item.allowedAudioSpatializationFormats = []
+            seeker.isReady = false
             player.replaceCurrentItem(with: item)
+            seek(selection.start)
             playbackEndObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
-                    self.updatePlaybackPosition(self.player.currentTime().seconds)
+                    guard let range = self.appliedPlaybackRange, self.isPlaybackRequested,
+                          !self.seeker.isSeeking else { return }
+                    let time = self.player.currentTime().seconds
+                    guard time.isFinite, time >= range.end - max(self.frameDuration, 0.001) else { return }
+                    self.updatePlaybackPosition(range.end)
                 }
             }
             itemObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
@@ -378,7 +411,7 @@ final class MediaTrimModel: ObservableObject {
     private func releasePlaybackRange() {
         guard appliedPlaybackRange != nil else { return }
         player.currentItem?.reversePlaybackEndTime = .zero
-        player.currentItem?.forwardPlaybackEndTime = .invalid
+        player.currentItem?.forwardPlaybackEndTime = duration > 0 ? CMTime(seconds: duration, preferredTimescale: 600_000) : .invalid
         appliedPlaybackRange = nil
     }
 
@@ -559,6 +592,10 @@ final class MediaTrimModel: ObservableObject {
 
     func updatePlaybackPosition(_ time: Double) {
         guard !isStopped, time.isFinite, !isScrubbing, !seeker.isSeeking else { return }
+        if !isPlaybackRequested, let range = appliedPlaybackRange, position == range.end,
+           time >= range.end - max(frameDuration, 0.001), time <= range.end {
+            return
+        }
         if isPlaybackRequested, let range = appliedPlaybackRange, time < range.start { return }
         if isPlaybackRequested, let range = appliedPlaybackRange, time >= range.end - 2.0 / 600_000 {
             player.pause()
@@ -693,7 +730,8 @@ final class MediaTrimModel: ObservableObject {
         endScrubbing()
         guard let first = playbackRanges.first else { errorMessage = MediaTrimError.emptySelection.localizedDescription; return }
         isPlaybackRequested = true
-        if position < first.start || MediaTrimPlayback.range(atOrAfter: position, in: playbackRanges) == nil {
+        let reachedEnd = playbackRanges.last.map { position >= $0.end - 2.0 / 600_000 } ?? false
+        if position < first.start || reachedEnd || MediaTrimPlayback.range(atOrAfter: position, in: playbackRanges) == nil {
             releasePlaybackRange()
             seek(first.start)
         }
@@ -805,28 +843,39 @@ final class MediaTrimModel: ObservableObject {
     }
 
     func stop() {
+        guard !isStopped else { return }
+        let work = [loadTask, saveTask, frameCaptureTask, frameCaptureMessageTask,
+                    wheelFinishTask, handleDragTask, waveformTask, waveformDetailTask].compactMap { $0 }
+        for task in work { task.cancel() }
+        TemporaryMediaFiles.shared.unregisterShutdownAction(shutdownID)
         playbackSpeed = 1
         isStopped = true
         cancelPendingScrubbing()
         seeker.stop()
-        saveTask?.cancel()
         saveTask = nil
-        frameCaptureTask?.cancel()
         frameCaptureTask = nil
         isCapturingFrame = false
-        frameCaptureMessageTask?.cancel()
         frameCaptureMessageTask = nil
-        waveformTask?.cancel()
         waveformTask = nil
-        waveformDetailTask?.cancel()
         waveformDetailTask = nil
         if let playbackEndObserver { NotificationCenter.default.removeObserver(playbackEndObserver); self.playbackEndObserver = nil }
         pausePlayback()
         itemObservation = nil
         if let observer { player.removeTimeObserver(observer); self.observer = nil }
         player.replaceCurrentItem(with: nil)
-        previewSource?.removeTemporaryFiles()
+        let preview = previewSource
         previewSource = nil
+        let cleanup = Task {
+            for task in work { await task.value }
+            preview?.removeTemporaryFiles()
+        }
+        cleanupTask = cleanup
+        TemporaryMediaFiles.shared.trackCleanup(cleanup)
+    }
+
+    func stopAndWait() async {
+        stop()
+        await cleanupTask?.value
     }
 }
 
@@ -970,7 +1019,7 @@ struct MediaTrimView: View {
                 Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
             Text(model.isAudioOnly
-                 ? "Saving replaces this file and keeps its filename. Save trims and cuts without re-encoding. Boundaries may shift slightly. Use Encode and save for precise timing."
+                 ? ""
                  : "Saving without encoding is faster, but some media players may briefly show hidden frames outside the selection. Most platforms like Discord and YouTube will display the video as intended. Encode and save prevents this and makes the video more compatible with Apple devices, but is slower.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
@@ -999,7 +1048,9 @@ struct MediaTrimView: View {
                                alignment: .topTrailing, isEnabled: !model.cuts.isEmpty && !model.isSaving)
             }
         }
-        .padding(24)
+        .padding(.horizontal, 24)
+        .padding(.top, ControlMetrics.windowTopInset)
+        .padding(.bottom, 24)
         .frame(minWidth: 640, idealWidth: 760, minHeight: 660, idealHeight: 760)
         .task { await model.load() }
         .onDisappear { model.stop() }
@@ -1038,12 +1089,12 @@ struct MediaTrimView: View {
 
     private var videoPreview: some View {
         GeometryReader { geometry in
-            let width = max(1, min(geometry.size.width, (geometry.size.height - 24) * 16 / 9))
+            let width = MediaPreviewLayout.videoWidth(in: geometry.size)
             VStack(spacing: 8) {
                 VideoPreviewPlayer(player: model.player, onReady: model.previewDisplayed)
                     .frame(width: width, height: width * 9 / 16)
-                    .background(.black, in: RoundedRectangle(cornerRadius: 8))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .background(.black)
+                    .clipped()
                     .overlay { if model.isPreparingPreview && model.errorMessage == nil { ProgressView() } }
                 playheadInformation
             }
@@ -1104,7 +1155,13 @@ struct MediaTrimView: View {
     }
 }
 
-private struct TrimPlaybackButtonStyle: ButtonStyle {
+enum MediaPreviewLayout {
+    static func videoWidth(in size: CGSize) -> CGFloat {
+        max(1, min(size.width, (size.height - 24) * 16 / 9))
+    }
+}
+
+struct TrimPlaybackButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {

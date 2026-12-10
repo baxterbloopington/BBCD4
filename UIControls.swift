@@ -21,21 +21,93 @@ enum DownloadFolderPicker {
     }
 }
 
-private struct HoverHintLayout: Layout {
-    let horizontalAlignment: HorizontalAlignment
+private final class HoverHintAnchorView: NSView {
+    var panel: NSPanel?
+    var scrollMonitor: Any?
+    var message = ""
+    var trailing = false
+    var below = false
+    var dismiss: (() -> Void)?
+
+    func show() {
+        guard let window, window.isVisible, !visibleRect.isEmpty else { hide(); return }
+        hide()
+        let longestLine = message.components(separatedBy: .newlines).map {
+            ($0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
+        }.max() ?? 0
+        let textWidth = max(1, min(290, ceil(longestLine)))
+        let content = Text(message).font(.system(size: 11)).multilineTextAlignment(.leading)
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: textWidth, alignment: .leading)
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 4))
+            .overlay { RoundedRectangle(cornerRadius: 4).stroke(.white.opacity(0.14), lineWidth: 1) }
+        let hostingView = NSHostingView(rootView: content)
+        let fittingSize = hostingView.fittingSize
+        let size = NSSize(width: ceil(fittingSize.width), height: ceil(fittingSize.height))
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true
+        panel.isReleasedWhenClosed = false
+        panel.level = .popUpMenu
+        panel.appearance = window.effectiveAppearance
+        panel.contentView = hostingView
+        let rect = window.convertToScreen(convert(bounds, to: nil))
+        let screen = window.screen?.visibleFrame ?? rect.insetBy(dx: -500, dy: -500)
+        let x = min(screen.maxX - size.width - 4, max(screen.minX + 4, trailing ? rect.maxX - size.width : rect.minX))
+        let preferredY = below ? rect.minY - size.height - 8 : rect.maxY + 8
+        let y = min(screen.maxY - size.height - 4, max(screen.minY + 4, preferredY))
+        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        window.addChildWindow(panel, ordered: .above)
+        panel.orderFront(nil)
+        self.panel = panel
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            self?.hide()
+            self?.dismiss?()
+            return event
+        }
+    }
+
+    func hide() {
+        if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor); self.scrollMonitor = nil }
+        if let panel {
+            panel.parent?.removeChildWindow(panel)
+            panel.close()
+            self.panel = nil
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { hide() }
+    }
+}
+
+private struct HoverHintAnchor: NSViewRepresentable {
+    let message: String
+    let alignment: Alignment
     let below: Bool
+    @Binding var visible: Bool
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        proposal.replacingUnspecifiedDimensions(by: .zero)
+    func makeNSView(context: Context) -> HoverHintAnchorView { HoverHintAnchorView() }
+
+    func updateNSView(_ view: HoverHintAnchorView, context: Context) {
+        view.dismiss = { visible = false }
+        let changed = view.message != message || view.trailing != (alignment.horizontal == .trailing) || view.below != below
+        view.message = message
+        view.trailing = alignment.horizontal == .trailing
+        view.below = below
+        if visible {
+            if view.panel == nil || changed { view.show() }
+        } else { view.hide() }
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard let tooltip = subviews.first else { return }
-        let size = tooltip.sizeThatFits(ProposedViewSize(width: 300, height: nil))
-        let x = horizontalAlignment == .trailing ? bounds.maxX - size.width : bounds.minX
-        let y = below ? bounds.maxY + 8 : bounds.minY - size.height - 8
-        tooltip.place(at: CGPoint(x: x, y: y), anchor: .topLeading, proposal: ProposedViewSize(size))
-    }
+    static func dismantleNSView(_ view: HoverHintAnchorView, coordinator: ()) { view.hide(); view.dismiss = nil }
 }
 
 private struct DelayedHoverHint: ViewModifier {
@@ -74,26 +146,15 @@ private struct DelayedHoverHint: ViewModifier {
                     isVisible = false
                 }
             }
-            .overlay {
-                if isVisible {
-                    HoverHintLayout(horizontalAlignment: alignment.horizontal, below: below) {
-                        Text(message)
-                            .font(.system(size: 11))
-                            .lineLimit(nil)
-                            .multilineTextAlignment(.leading)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .stroke(.white.opacity(0.14), lineWidth: 1)
-                            }
-                    }
+            .background {
+                HoverHintAnchor(message: message, alignment: alignment, below: below, visible: $isVisible)
                     .allowsHitTesting(false)
-                }
             }
-            .zIndex(isVisible ? 1 : 0)
-            .onDisappear { pendingWork?.cancel() }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+                pendingWork?.cancel()
+                isVisible = false
+            }
+            .onDisappear { pendingWork?.cancel(); isVisible = false }
     }
 }
 
@@ -182,30 +243,33 @@ final class ScrollStepHostingView<Content: View>: NSHostingView<Content> {
 }
 
 enum ControlMetrics {
-    static let height: CGFloat = 32
+    static let height: CGFloat = 28
+    static let windowTopInset: CGFloat = 12
     static let formSectionSpacing: CGFloat = 12
     static let headerSectionSpacing: CGFloat = 12
     static let encodeRowSpacing: CGFloat = 10
     static let actionRowHeight: CGFloat = 44
     static let inputRowSpacing: CGFloat = 18
-    static let formLabelHeight: CGFloat = 24
-    static let labelToControlSpacing: CGFloat = 9
-    static let cornerRadius: CGFloat = 10
+    static let formLabelHeight: CGFloat = 20
+    static let labelToControlSpacing: CGFloat = 6
+    static let cornerRadius: CGFloat = 8
     static let hoverOpacity = 0.08
     static let controlBorderOpacity = 0.10
     static let dateTimeAccessoryWidth: CGFloat = 44
     static let timeChevronOffset: CGFloat = 0
+    static let menuChevronOffset: CGFloat = 4
     static let timeChevronHitWidth: CGFloat = 38
-    static let timeChevronHitHeight: CGFloat = 32
+    static let timeChevronHitHeight = height
     static let durationAccessoryWidth: CGFloat = 28
     static let fieldGap: CGFloat = 16
     static let iconButtonGap: CGFloat = 8
+    static let iconButtonWidth: CGFloat = 34
     static let settingsRowHeight: CGFloat = 24
     static let dateWidth: CGFloat = 160
     static let timeWidth: CGFloat = 160
-    static let mainContentWidth = streamSelectorWidth + iconButtonGap + 44
+    static let mainContentWidth = streamSelectorWidth + iconButtonGap + iconButtonWidth
     static let mainWindowWidth = mainContentWidth + 48
-    static let mainWindowHeight: CGFloat = 500
+    static let mainWindowHeight: CGFloat = 447
     static let streamSelectorWidth = durationRowWidth
     static var dateTimeValueWidth: CGFloat { dateWidth - dateTimeAccessoryWidth }
     static var timeValueWidth: CGFloat { timeWidth - timeChevronHitWidth }
@@ -348,7 +412,7 @@ private struct HoverPrimaryButton: View {
         configuration.label
             .foregroundStyle(.white)
             .padding(.horizontal, 18)
-            .frame(maxWidth: .infinity, minHeight: 36)
+            .frame(maxWidth: .infinity, minHeight: ControlMetrics.height)
             .background(
                 isHovered ? Color.accentColor.opacity(0.76) : Color.accentColor,
                 in: RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius, style: .continuous)
@@ -371,8 +435,8 @@ private struct HoverUpdateButton: View {
     var body: some View {
         configuration.label
             .foregroundStyle(.white)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 12)
+            .frame(minHeight: ControlMetrics.height)
             .background(
                 isHovered ? Color(red: 67.0 / 255.0, green: 145.0 / 255.0, blue: 22.0 / 255.0) : Color(red: 49.0 / 255.0, green: 107.0 / 255.0, blue: 16.0 / 255.0),
                 in: RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius, style: .continuous)
@@ -417,7 +481,7 @@ private struct HoverGlassIconButton: View {
 
     var body: some View {
         configuration.label
-            .frame(maxWidth: .infinity, minHeight: ControlMetrics.height)
+            .frame(width: ControlMetrics.iconButtonWidth, height: ControlMetrics.height)
             .modifier(GlassButtonSurface(isPressed: configuration.isPressed, disabledOpacity: 0.2))
     }
 }
@@ -622,7 +686,7 @@ private struct DurationStepperAccessory: View {
     var onHoverChanged: ((Bool) -> Void)? = nil
     @State private var isHovered = false
 
-    private let chevronWidth: CGFloat = 18
+    private let chevronWidth: CGFloat = 12
 
     var body: some View {
         ScrollStepControl(onStep: { step in value = min(max(value + step, range.lowerBound), range.upperBound) }) {
@@ -760,7 +824,7 @@ private struct RepeatButton: NSViewRepresentable {
     func updateNSView(_ button: NSButton, context: Context) {
         context.coordinator.action = action
         button.image = NSImage(systemSymbolName: image, accessibilityDescription: image == "chevron.up" ? "Increase" : "Decrease")?
-            .withSymbolConfiguration(.init(pointSize: 16, weight: .medium))
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
         button.contentTintColor = .labelColor
         button.isEnabled = context.environment.isEnabled
     }

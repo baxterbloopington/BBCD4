@@ -21,7 +21,9 @@ struct DownloadQueueView: View {
                     .font(.largeTitle.weight(.bold))
                 Spacer()
             }
-            .padding(24)
+            .padding(.horizontal, 24)
+            .padding(.top, ControlMetrics.windowTopInset)
+            .padding(.bottom, 24)
 
             List {
                 if let request = downloadController.currentRequest, downloadController.isDownloading {

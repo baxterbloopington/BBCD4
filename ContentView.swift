@@ -42,7 +42,7 @@ struct ContentView: View {
 
     @State private var encodeH265 = EncodingConfiguration.defaultEnabled
     @State private var editOutput = MediaTrimPreferences.defaultEnabled
-    @State private var scheduleRecording = false
+    @State private var isSchedulingDownload = false
     @State private var startDate = Date()
     @State private var hours = 0
     @State private var minutes = 1
@@ -52,6 +52,7 @@ struct ContentView: View {
     @State private var isShowingCalendar = false
     @State private var validationMessage: String?
     @State private var isManagingStreams = false
+    @State private var isShowingStreamViewer = false
     @State private var isShowingSettings = false
     @State private var isShowingDownloadQueue = false
     @State private var isShowingPresets = false
@@ -104,7 +105,7 @@ struct ContentView: View {
     }
 
     private var canRequestDownload: Bool {
-        (!downloadController.isDownloading || scheduleRecording)
+        (!downloadController.isDownloading || isSchedulingDownload)
             && streamStore.selectedStream != nil
             && duration > 0
     }
@@ -134,7 +135,7 @@ struct ContentView: View {
         case .openManageStreams:
             showSecondaryWindow(title: "Manage streams", isPresented: $isManagingStreams)
         case .download:
-            if downloadController.isDownloading && !scheduleRecording {
+            if downloadController.isDownloading && !isSchedulingDownload {
                 isShowingCancelConfirmation = true
             } else {
                 guard canStartDownload else { return false }
@@ -228,6 +229,13 @@ struct ContentView: View {
 
     private var keyboardEnabledContent: some View {
         queueWindowContent
+            .childWindow(isPresented: $isShowingStreamViewer, title: "Stream viewer", size: NSSize(width: 760, height: max(660, min(880, (NSScreen.main?.visibleFrame.height ?? 912) - 32))), clearsTextFocusOnClickOutside: true) {
+                if let stream = streamStore.selectedStream {
+                    StreamViewerView(stream: stream, timeOptionsStore: timeOptionsStore, download: downloadStreamSelection)
+                        .environmentObject(streamStore)
+                        .environmentObject(streamAvailability)
+                }
+            }
             .childWindow(isPresented: $isShowingPresets, title: "Download presets", size: NSSize(width: ControlMetrics.mainWindowWidth, height: 420)) {
                 DownloadPresetsView(store: presetStore, timeOptionsStore: timeOptionsStore)
                     .environmentObject(streamStore)
@@ -267,7 +275,7 @@ struct ContentView: View {
         .onDisappear(perform: removeShortcutEventMonitor)
         .onChange(of: startDate) { _, _ in syncDateInputs() }
         .onChange(of: dateFormat) { _, _ in syncDateInputs() }
-        .onChange(of: scheduleRecording) { _, isScheduled in
+        .onChange(of: isSchedulingDownload) { _, isScheduled in
             if !isScheduled {
                 startDate = DownloadLimits.immediateStart(from: startDate, duration: duration,
                                                          category: streamStore.selectedStream?.category ?? .television)
@@ -422,7 +430,7 @@ struct ContentView: View {
         }
         .frame(width: ControlMetrics.mainContentWidth, alignment: .leading)
         .padding(.horizontal, 24)
-        .padding(.top, 12)
+        .padding(.top, ControlMetrics.windowTopInset)
     }
 
     private var duration: Int {
@@ -430,11 +438,10 @@ struct ContentView: View {
     }
 
     private var mainHeader: some View {
-        HStack(alignment: .center) {
-            Text("BBCD4")
-                .font(.largeTitle.weight(.bold))
-            Spacer()
+        HStack(alignment: .center, spacing: ControlMetrics.iconButtonGap) {
+            previewButton
             presetMenu
+            Spacer()
             if updateChecker.release != nil {
                 Button {
                     isShowingUpdate = true
@@ -444,7 +451,16 @@ struct ContentView: View {
                 .buttonStyle(HoverUpdateButtonStyle())
             }
         }
-        .frame(height: 44)
+        .frame(height: ControlMetrics.height)
+    }
+
+    private var previewButton: some View {
+        Button {
+            showSecondaryWindow(title: "Stream viewer", isPresented: $isShowingStreamViewer)
+        } label: { Text("Stream viewer") }
+        .buttonStyle(HoverGlassButtonStyle())
+        .hoverHint("Browse and select a clip from this stream’s archive")
+        .disabled(streamStore.selectedStream == nil)
     }
 
     private var presetMenu: some View {
@@ -452,9 +468,16 @@ struct ContentView: View {
             Text("Presets")
             Image(systemName: "chevron.down")
                 .font(.system(size: 11, weight: .semibold))
+                .offset(x: ControlMetrics.menuChevronOffset)
         }
         .padding(.horizontal, 12)
         .frame(height: ControlMetrics.height)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius, style: .continuous)
+                .stroke(Color.primary.opacity(ControlMetrics.controlBorderOpacity), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
         .overlay {
             PresetMenuTrigger(presets: presetStore.presets, canSave: streamStore.selectedStream != nil && duration > 0,
                               apply: applyPreset, save: { isSavingPreset = true }, manage: {
@@ -516,8 +539,8 @@ struct ContentView: View {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 16, weight: .medium))
                 }
-                .buttonStyle(HoverGlassButtonStyle())
-                .frame(width: 44, height: ControlMetrics.height)
+                .buttonStyle(HoverGlassIconButtonStyle())
+                .frame(width: ControlMetrics.iconButtonWidth, height: ControlMetrics.height)
                 .hoverHint("Manage streams", alignment: .topTrailing)
             }
         }
@@ -620,14 +643,14 @@ struct ContentView: View {
     }
 
     private var primaryDownloadButton: some View {
-        Button(scheduleRecording ? "Schedule" : downloadController.isDownloading ? "Cancel" : "Download", action: handlePrimaryDownloadButton)
+        Button(isSchedulingDownload ? "Schedule" : downloadController.isDownloading ? "Cancel" : "Download", action: handlePrimaryDownloadButton)
             .buttonStyle(HoverPrimaryButtonStyle())
             .frame(width: ControlMetrics.durationWidth, height: ControlMetrics.height)
             .disabled(!downloadController.isDownloading && (streamStore.selectedStream == nil || duration == 0))
     }
 
     private func handlePrimaryDownloadButton() {
-        if downloadController.isDownloading && !scheduleRecording {
+        if downloadController.isDownloading && !isSchedulingDownload {
             isShowingCancelConfirmation = true
         } else {
             requestDownload()
@@ -641,31 +664,32 @@ struct ContentView: View {
                     .font(.system(size: 16, weight: .medium))
             }
             .buttonStyle(HoverGlassIconButtonStyle())
-            .frame(width: 44, height: ControlMetrics.height)
+            .frame(width: ControlMetrics.iconButtonWidth, height: ControlMetrics.height)
             .disabled(!canAddToQueue)
             .buttonCursor(isEnabled: canAddToQueue)
-            .hoverHint(scheduleRecording ? "Add scheduled download to queue" : "Add download to queue", isEnabled: canAddToQueue)
+            .hoverHint(isSchedulingDownload ? "Add scheduled download to queue" : "Add download to queue", isEnabled: canAddToQueue)
 
             Button(action: showDownloadQueue) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "list.bullet")
-                        .font(.system(size: 16, weight: .medium))
-                    if !downloadController.queue.isEmpty || !downloadController.pendingEdits.isEmpty {
-                        Text("\(downloadController.queue.count + downloadController.pendingEdits.count)")
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .frame(minWidth: 18, minHeight: 18)
-                            .background(Color.red, in: Capsule())
-                            .overlay {
-                                Capsule().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1)
-                            }
-                            .offset(x: 12, y: -12)
-                            .accessibilityLabel("\(downloadController.queue.count) downloads queued, \(downloadController.pendingEdits.count) awaiting editing")
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 16, weight: .medium))
+                    .frame(width: 20, height: 20)
+                    .overlay(alignment: .topTrailing) {
+                        if !downloadController.queue.isEmpty || !downloadController.pendingEdits.isEmpty {
+                            Text("\(downloadController.queue.count + downloadController.pendingEdits.count)")
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .frame(minWidth: 18, minHeight: 18)
+                                .background(Color.red, in: Capsule())
+                                .overlay {
+                                    Capsule().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1)
+                                }
+                                .offset(x: 10, y: -10)
+                                .accessibilityLabel("\(downloadController.queue.count) downloads queued, \(downloadController.pendingEdits.count) awaiting editing")
+                        }
                     }
-                }
             }
             .buttonStyle(HoverGlassIconButtonStyle())
-            .frame(width: 44, height: ControlMetrics.height)
+            .frame(width: ControlMetrics.iconButtonWidth, height: ControlMetrics.height)
             .disabled(!canViewDownloadQueue)
             .buttonCursor(isEnabled: canViewDownloadQueue)
             .hoverHint("Show download queue", isEnabled: canViewDownloadQueue)
@@ -685,10 +709,10 @@ struct ContentView: View {
             Toggle("Edit", isOn: $editOutput)
                 .toggleStyle(.checkbox)
                 .hoverHint("Trim and cut media after downloading", alignment: .topLeading)
-            encodeToggle
-            Toggle("Schedule", isOn: $scheduleRecording)
+            Toggle("Schedule", isOn: $isSchedulingDownload)
                 .toggleStyle(.checkbox)
                 .hoverHint("Allows selection of a date and time\nin the future to schedule a download", alignment: .topLeading)
+            encodeToggle
         }
     }
 
@@ -716,8 +740,8 @@ struct ContentView: View {
                 .font(.system(size: 16, weight: .medium))
                 .frame(width: 22, height: 22)
         }
-        .buttonStyle(HoverGlassButtonStyle())
-        .frame(width: 44, height: 44)
+        .buttonStyle(HoverGlassIconButtonStyle())
+        .frame(width: ControlMetrics.iconButtonWidth, height: ControlMetrics.height)
         .hoverHint("Settings", alignment: .topTrailing)
     }
 
@@ -733,6 +757,22 @@ struct ContentView: View {
         if let path = DownloadFolderPicker.choose(currentPath: downloadFolderPath) {
             downloadFolderPath = path
         }
+    }
+
+    private func downloadStreamSelection(stream: Stream, start: Date, end: Date, addToQueue: Bool) throws {
+        let range = try StreamViewerRange(start: start, end: end, category: stream.category)
+        let duration = Int(range.duration.rounded(.up))
+        guard duration > 0, duration <= DownloadLimits.maximumSelectableHours * 3_600 else {
+            throw MediaTrimError.invalidRange
+        }
+        let request = DownloadRequest(stream: stream, start: start, duration: duration, outputFolder: downloadFolder,
+            encodeH265: MediaTrimPreferences.canEncodeDownload(category: stream.category, editing: editOutput) && encodeH265,
+            retryAttempts: max(1, min(10, downloadAttempts)), retryDelay: DownloadLimits.retryDelay(retryDelay),
+            maximumConcurrentSegments: sequentialDownloads ? 1 : max(1, min(50, segmentDownloadLimit)),
+            filenameFormat: DownloadFilenameFormat(rawValue: downloadFilenameFormat) ?? .defaultFormat,
+            encodingConfiguration: EncodingConfiguration.load(), editOutput: editOutput)
+        if addToQueue { downloadController.enqueue(request) }
+        else { downloadController.submit(request) }
     }
 
     private func requestDownload(addToQueue: Bool = false) {
@@ -760,9 +800,9 @@ struct ContentView: View {
             filenameFormat: DownloadFilenameFormat(rawValue: downloadFilenameFormat) ?? .defaultFormat,
             encodingConfiguration: EncodingConfiguration.load(),
             editOutput: editOutput,
-            isScheduled: scheduleRecording
+            isScheduled: isSchedulingDownload
         )
-        if scheduleRecording {
+        if isSchedulingDownload {
             downloadController.enqueue(request)
             showQueueConfirmation("Download scheduled")
         } else if addToQueue, downloadController.isDownloading {
@@ -836,7 +876,7 @@ struct ContentView: View {
                                      second: time.second ?? 0, of: day) ?? startDate
         guard let date = DownloadLimits.scrolledStart(from: selected, step: step, duration: duration,
                                                      category: streamStore.selectedStream?.category ?? .television,
-                                                     scheduled: scheduleRecording) else { return }
+                                                     scheduled: isSchedulingDownload) else { return }
         applyDate(date)
     }
 
@@ -867,7 +907,7 @@ struct ContentView: View {
 
     private func isValidStartDate(_ date: Date) -> Bool {
         let now = Date()
-        if !scheduleRecording && date > now {
+        if !isSchedulingDownload && date > now {
             validationMessage = "Date and time cannot be in the future."
             return false
         }
@@ -882,7 +922,7 @@ struct ContentView: View {
     }
 
     private func isValidEndDate(_ date: Date, duration: Int) -> Bool {
-        if scheduleRecording {
+        if isSchedulingDownload {
             let availableAfter = date.addingTimeInterval(TimeInterval(duration) + 15)
             guard date >= DownloadLimits.earliestStart(for: selectedStreamIsRadio ? .radio : .television, now: availableAfter) else {
                 validationMessage = "This scheduled download would be too long to download in full. Choose a shorter duration."
@@ -1107,7 +1147,7 @@ private struct MainFormLabel: View {
 
     var body: some View {
         Text(title)
-            .font(.title3.weight(.semibold))
+            .font(.system(size: 14, weight: .semibold))
             .lineLimit(1)
             .frame(height: ControlMetrics.formLabelHeight, alignment: .bottomLeading)
     }
@@ -1189,7 +1229,7 @@ struct StreamSelector: View {
             .frame(width: ControlMetrics.streamSelectorWidth, height: ControlMetrics.height)
             .overlay(alignment: .trailing) {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .offset(x: ControlMetrics.timeChevronOffset)
                     .frame(width: ControlMetrics.timeChevronHitWidth, height: ControlMetrics.height)
                     .allowsHitTesting(false)
@@ -1474,7 +1514,7 @@ private final class TimeMenuTriggerView: NSView {
     }
 }
 
-private struct DateSelector: View {
+struct DateSelector: View {
     @Binding var value: String
     let dateFormat: String
     let onCommit: () -> Void
@@ -1608,7 +1648,7 @@ struct TimeSelector: View {
 
             ZStack {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .offset(x: ControlMetrics.timeChevronOffset)
 
                 TimeMenuTrigger(

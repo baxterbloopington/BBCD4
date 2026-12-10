@@ -122,6 +122,7 @@ extension DownloadRequest {
     private enum CodingKeys: String, CodingKey {
         case stream, start, duration, outputFolder, encodeH265, retryAttempts, retryDelay
         case maximumConcurrentSegments, filenameFormat, encodingConfiguration
+        // Keep the released storage key so existing queues preserve their editing choice.
         case editOutput = "trimVideo"
         case isScheduled
     }
@@ -198,6 +199,124 @@ extension QueuedDownload {
 struct DownloadUpdate: Sendable {
     let status: String
     let progress: Double
+}
+
+private enum FragmentMediaTiming {
+    private struct Box {
+        let type: String
+        let payload: Range<Int>
+    }
+
+    static func firstPresentationTime(in url: URL) -> Double? {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        guard let data = try? file.read(upToCount: 1_048_576) else { return nil }
+        func uint(_ offset: Int, _ count: Int = 4) -> UInt64? {
+            guard offset >= 0, count > 0, offset <= data.count - count else { return nil }
+            return (offset..<(offset + count)).reduce(UInt64(0)) { ($0 << 8) | UInt64(data[$1]) }
+        }
+        func boxes(_ range: Range<Int>) -> [Box] {
+            var result: [Box] = [], position = range.lowerBound
+            while position <= range.upperBound - 8 {
+                guard let small = uint(position) else { break }
+                let header = small == 1 ? 16 : 8
+                let length = small == 1 ? uint(position + 8, 8) : small == 0 ? UInt64(range.upperBound - position) : small
+                guard let length, length >= header, length <= range.upperBound - position else { break }
+                let end = position + Int(length)
+                let type = String(decoding: data[(position + 4)..<(position + 8)], as: UTF8.self)
+                result.append(Box(type: type, payload: (position + header)..<end))
+                position = end
+            }
+            return result
+        }
+        var scales: [UInt64: Double] = [:], defaults: [UInt64: UInt64] = [:]
+        let top = boxes(0..<data.count)
+        guard let moov = top.first(where: { $0.type == "moov" }) else { return nil }
+        for trak in boxes(moov.payload).filter({ $0.type == "trak" }) {
+            let children = boxes(trak.payload)
+            guard let tkhd = children.first(where: { $0.type == "tkhd" }),
+                  let mdia = children.first(where: { $0.type == "mdia" }) else { continue }
+            let media = boxes(mdia.payload)
+            guard let mdhd = media.first(where: { $0.type == "mdhd" }),
+                  let hdlr = media.first(where: { $0.type == "hdlr" }),
+                  hdlr.payload.count >= 12 else { continue }
+            let kind = String(decoding: data[(hdlr.payload.lowerBound + 8)..<(hdlr.payload.lowerBound + 12)], as: UTF8.self)
+            guard ["vide", "soun"].contains(kind), let tkVersion = uint(tkhd.payload.lowerBound, 1),
+                  let mdVersion = uint(mdhd.payload.lowerBound, 1),
+                  let id = uint(tkhd.payload.lowerBound + (tkVersion == 1 ? 20 : 12)),
+                  let scale = uint(mdhd.payload.lowerBound + (mdVersion == 1 ? 20 : 12)), scale > 0 else { continue }
+            scales[id] = Double(scale)
+        }
+        if let mvex = boxes(moov.payload).first(where: { $0.type == "mvex" }) {
+            for trex in boxes(mvex.payload).filter({ $0.type == "trex" }) {
+                if let id = uint(trex.payload.lowerBound + 4), let duration = uint(trex.payload.lowerBound + 12) { defaults[id] = duration }
+            }
+        }
+        for moof in top.filter({ $0.type == "moof" }) {
+            var earliest: Double?
+            for traf in boxes(moof.payload).filter({ $0.type == "traf" }) {
+                let children = boxes(traf.payload)
+                guard let tfhd = children.first(where: { $0.type == "tfhd" }),
+                      let tfdt = children.first(where: { $0.type == "tfdt" }),
+                      let flags = uint(tfhd.payload.lowerBound), let id = uint(tfhd.payload.lowerBound + 4),
+                      let scale = scales[id], let version = uint(tfdt.payload.lowerBound, 1),
+                      let base = uint(tfdt.payload.lowerBound + 4, version == 1 ? 8 : 4) else { continue }
+                var field = tfhd.payload.lowerBound + 8
+                if flags & 1 != 0 { field += 8 }
+                if flags & 2 != 0 { field += 4 }
+                let defaultDuration = flags & 8 != 0 ? uint(field) : defaults[id]
+                var decodeTime = Double(base)
+                for trun in children.filter({ $0.type == "trun" }) {
+                    guard let runFlags = uint(trun.payload.lowerBound), let count = uint(trun.payload.lowerBound + 4), count <= 100_000 else { continue }
+                    var position = trun.payload.lowerBound + 8
+                    if runFlags & 1 != 0 { position += 4 }
+                    if runFlags & 4 != 0 { position += 4 }
+                    for _ in 0..<Int(count) {
+                        let duration: UInt64?
+                        if runFlags & 0x100 != 0 { duration = uint(position); position += 4 } else { duration = defaultDuration }
+                        if runFlags & 0x200 != 0 { position += 4 }
+                        if runFlags & 0x400 != 0 { position += 4 }
+                        var composition = 0.0
+                        if runFlags & 0x800 != 0 {
+                            guard let offset = uint(position) else { break }
+                            composition = runFlags >> 24 == 1 ? Double(Int32(bitPattern: UInt32(offset))) : Double(offset)
+                            position += 4
+                        }
+                        guard position <= trun.payload.upperBound, let duration, duration > 0 else { break }
+                        let presentation = (decodeTime + composition) / scale
+                        earliest = min(earliest ?? presentation, presentation)
+                        decodeTime += Double(duration)
+                    }
+                }
+            }
+            if let earliest { return earliest }
+        }
+        return nil
+    }
+}
+
+struct StreamSegmentClock: Codable, Sendable {
+    let referenceStart: Date
+    let referenceSegment: Int
+    let segmentDuration: Double
+
+    func date(for segment: Int) -> Date {
+        referenceStart.addingTimeInterval((Double(segment) - Double(referenceSegment)) * segmentDuration)
+    }
+
+    func segments(for request: DownloadRequest) throws -> [Int] {
+        Array(try DownloadEngine.segmentRange(start: request.start, duration: request.duration,
+            referenceStart: referenceStart, referenceSegment: referenceSegment, segmentDuration: segmentDuration))
+    }
+
+    func save(in workspace: URL) throws {
+        try JSONEncoder().encode(self).write(to: workspace.appendingPathComponent("segment-timing.json"), options: .atomic)
+    }
+
+    static func load(in workspace: URL) -> Self? {
+        guard let data = try? Data(contentsOf: workspace.appendingPathComponent("segment-timing.json")) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
 }
 
 enum PartialDownloadKind: Sendable {
@@ -377,6 +496,7 @@ enum DownloadNotifications {
     }
 
     static func requestPermission() {
+        guard AppResources.isAppBundle else { return }
         guard startSystem || completionSystem || failureSystem || streamCheckSystem else {
             return
         }
@@ -454,6 +574,7 @@ enum DownloadNotifications {
         userInfo: [String: String] = [:],
         categoryIdentifier: String? = nil
     ) {
+        guard AppResources.isAppBundle else { return }
         Task {
             let center = UNUserNotificationCenter.current()
             let settings = await center.notificationSettings()
@@ -786,10 +907,10 @@ final class DownloadController: ObservableObject {
         let cancelledTask = activeTask
         cancelledTask?.cancel()
         if let incomplete = activeIncompleteDownload {
-            Task {
+            TemporaryMediaFiles.shared.trackCleanup(Task {
                 await cancelledTask?.value
                 DownloadEngine.discard(incomplete)
-            }
+            })
         }
         activeTask = nil
         activeOperationID = nil
@@ -990,11 +1111,14 @@ final class DownloadController: ObservableObject {
         defaults.set(data, forKey: pendingEditsKey)
     }
 
-    func prepareToQuit() {
+    @discardableResult
+    func prepareToQuit() -> [Task<Void, Never>] {
+        let work = [activeTask, editingTask, scheduleTask].compactMap { $0 }
         isShuttingDown = true
         editingTask?.cancel()
         scheduleTask?.cancel()
         scheduleTask = nil
+        return work
     }
 
     private func retainIncompleteDownload(_ incomplete: IncompleteDownload, resolution: IncompleteResolution? = nil, errorMessage: String? = nil) {
@@ -1060,13 +1184,13 @@ final class DownloadController: ObservableObject {
         }
         guard !isShuttingDown, !isDownloading else { return }
         let now = currentDate()
-        let recording = scheduledDownloads.first { $0.request.availableAfter <= now }
-        if recording == nil, let index = incompleteJobs.firstIndex(where: { $0.resolution != nil }) {
+        let dueScheduledDownload = scheduledDownloads.first { $0.request.availableAfter <= now }
+        if dueScheduledDownload == nil, let index = incompleteJobs.firstIndex(where: { $0.resolution != nil }) {
             let job = incompleteJobs.remove(at: index)
             startIncompleteResolution(job)
             return
         }
-        let nextIndex = recording.flatMap { recording in queue.firstIndex { $0.id == recording.id } }
+        let nextIndex = dueScheduledDownload.flatMap { download in queue.firstIndex { $0.id == download.id } }
             ?? (isQueuePaused || !incompleteJobs.isEmpty ? nil : queue.firstIndex { !$0.request.isScheduled })
         guard let index = nextIndex else {
             guard let nextDate = queue.filter({ $0.request.isScheduled }).map(\.request.availableAfter).min() else { return }
@@ -1130,6 +1254,41 @@ enum DownloadEngine {
         configuration.urlCache = nil
         return URLSession(configuration: configuration)
     }()
+
+    static func streamViewerSource(for stream: Stream) async throws -> StreamViewerSource {
+        guard let url = URL(string: stream.url), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+            throw DownloadError.invalidStream
+        }
+        let path = url.path.lowercased()
+        if path.hasSuffix(".mpd") {
+            let manifest = try await parseMPD(url)
+            let selected = [selectVideo(from: manifest.representations), selectAudio(from: manifest.representations)].compactMap { $0 }
+            guard !selected.isEmpty else { throw StreamViewerError.unsupported }
+            let hasVideo = selected.contains { $0.type == .video }
+            func track(_ representation: MPDRepresentation) -> StreamViewerTrack {
+                StreamViewerTrack(kind: representation.type == .video ? .video : .audio,
+                    initialization: representation.initialization, media: representation.media,
+                    segmentDuration: representation.segmentDuration ?? segmentDuration,
+                    referenceDate: hasVideo ? Date(timeIntervalSince1970: representation.presentationTimeOffset ?? 0) : manifest.availabilityStartTime ?? Date(timeIntervalSince1970: 0),
+                    referenceNumber: representation.startNumber)
+            }
+            let thumbnail = manifest.representations.filter { $0.type == .video }.min { $0.bandwidth < $1.bandwidth }
+            return StreamViewerSource(tracks: selected.map(track), thumbnailTrack: thumbnail.map(track))
+        }
+        if path.hasSuffix(".fmp4.m3u8") {
+            let template = try await parseFMP4Playlist(url)
+            return StreamViewerSource(tracks: [StreamViewerTrack(kind: .combined,
+                initialization: template.initialization, media: template.media, segmentDuration: template.clock.segmentDuration,
+                referenceDate: template.clock.referenceStart, referenceNumber: template.clock.referenceSegment)])
+        }
+        if path.hasSuffix(".m3u8") {
+            let playlist = try await parseHLSPlaylist(url)
+            return StreamViewerSource(tracks: [StreamViewerTrack(kind: .combined, initialization: nil,
+                media: playlist.media, segmentDuration: playlist.segmentDuration,
+                referenceDate: playlist.referenceStart, referenceNumber: playlist.referenceSegment)], unavailable: playlist.unavailable)
+        }
+        throw DownloadError.invalidStream
+    }
 
     static func streamIsAvailable(_ urlString: String) async throws -> Bool {
         guard let url = URL(string: urlString),
@@ -1288,9 +1447,9 @@ enum DownloadEngine {
         }
         guard request.end <= now else { throw DownloadError.futureTime }
 
-        let startSegment = segmentStarting(atOrBefore: request.start)
-        let endSegment = Int(ceil((request.start.timeIntervalSince1970 + Double(request.duration)) / segmentDuration)) - 1
-        let segments = Array(startSegment...endSegment)
+        var clock = StreamSegmentClock(referenceStart: Date(timeIntervalSince1970: 0), referenceSegment: 1, segmentDuration: segmentDuration)
+        var segments = try clock.segments(for: request)
+        let startSegment = segments[0]
         let workspace = FileManager.default.temporaryDirectory
             .appendingPathComponent("bbcd4-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
@@ -1303,6 +1462,8 @@ enum DownloadEngine {
 
         try FileManager.default.createDirectory(at: request.outputFolder, withIntermediateDirectories: true)
         var output = outputURL(for: request, firstSegment: startSegment, fileExtension: "mp4")
+        var mediaStart = request.start
+        var rangeWasEncoded = false
 
         if urlText.hasSuffix(".mpd") {
             await update(.init(status: "Checking stream…", progress: 0))
@@ -1311,6 +1472,11 @@ enum DownloadEngine {
             let audio = selectAudio(from: manifest.representations)
 
             if let video, let audio {
+                clock = StreamSegmentClock(referenceStart: Date(timeIntervalSince1970: video.presentationTimeOffset ?? 0), referenceSegment: video.startNumber,
+                    segmentDuration: video.segmentDuration ?? segmentDuration)
+                segments = try clock.segments(for: request)
+                output = outputURL(for: request, firstSegment: segments[0], fileExtension: "mp4")
+                try clock.save(in: workspace)
                 await update(.init(status: "Preparing download…", progress: 0))
                 try await fetch(video.initialization, to: workspace.appendingPathComponent("video.init"), request: request)
                 try await fetch(audio.initialization, to: workspace.appendingPathComponent("audio.init"), request: request)
@@ -1361,21 +1527,16 @@ enum DownloadEngine {
                 try concatenate([workspace.appendingPathComponent("audio.init")] + availableSegments.map {
                     workspace.appendingPathComponent("a_\($0).m4s")
                 }, to: workspace.appendingPathComponent("audio.mp4"))
+                mediaStart = await mediaStartDate(source: workspace.appendingPathComponent("video.mp4"),
+                    fallback: clock.date(for: availableSegments[0]), requested: request.start)
                 let mergeArguments = [
                     "-y", "-i", workspace.appendingPathComponent("video.mp4").path,
                     "-i", workspace.appendingPathComponent("audio.mp4").path
                 ]
-                    + codecArguments(for: request) + [output.path]
-                if request.shouldEncodeDownload {
-                    try await runFFmpegWithEncodingProgress(
-                        mergeArguments,
-                        duration: request.duration,
-                        update: update
-                    )
-                } else {
-                    await update(.init(status: "Merging…", progress: 1))
-                    try await runFFmpeg(mergeArguments)
-                }
+                    + ["-c", "copy"] + [output.path]
+                await update(.init(status: "Merging…", progress: 1))
+                try await mergeRequestedClip(mergeArguments, request: request, mediaStart: mediaStart, output: output, update: update)
+                rangeWasEncoded = request.shouldEncodeDownload
             } else if let audio {
                 guard let segmentDuration = audio.segmentDuration,
                       let availabilityStartTime = manifest.availabilityStartTime else {
@@ -1384,6 +1545,8 @@ enum DownloadEngine {
 
                 let audioSegments = Array(try segmentRange(start: request.start, duration: request.duration,
                     referenceStart: availabilityStartTime, referenceSegment: audio.startNumber, segmentDuration: segmentDuration))
+                clock = StreamSegmentClock(referenceStart: availabilityStartTime, referenceSegment: audio.startNumber, segmentDuration: segmentDuration)
+                try clock.save(in: workspace)
                 let startSegment = audioSegments[0]
                 output = outputURL(for: request, firstSegment: startSegment, fileExtension: "m4a")
 
@@ -1408,6 +1571,8 @@ enum DownloadEngine {
                 try concatenate([workspace.appendingPathComponent("audio.init")] + audioSegments.map {
                     workspace.appendingPathComponent("a_\($0).m4s")
                 }, to: workspace.appendingPathComponent("audio.mp4"))
+                mediaStart = await mediaStartDate(source: workspace.appendingPathComponent("audio.mp4"),
+                    fallback: clock.date(for: audioSegments[0]), requested: request.start)
                 await update(.init(status: "Saving audio…", progress: 1))
                 try await runFFmpeg([
                     "-y",
@@ -1420,6 +1585,10 @@ enum DownloadEngine {
         } else if urlText.contains(".fmp4.m3u8") {
             await update(.init(status: "Checking stream…", progress: 0))
             let playlist = try await parseFMP4Playlist(sourceURL)
+            clock = playlist.clock
+            segments = try clock.segments(for: request)
+            output = outputURL(for: request, firstSegment: segments[0], fileExtension: "mp4")
+            try clock.save(in: workspace)
             try await fetch(playlist.initialization, to: workspace.appendingPathComponent("fmp4.init"), request: request)
             let failures = try await fetchSegments(segments, maximumConcurrent: request.maximumConcurrentSegments, update: update) { segment in
                 try await fetch(segmentURL(playlist.media, number: segment), to: workspace.appendingPathComponent("f_\(segment).m4s"), request: request)
@@ -1439,26 +1608,24 @@ enum DownloadEngine {
             try concatenate([workspace.appendingPathComponent("fmp4.init")] + segments.map {
                 workspace.appendingPathComponent("f_\($0).m4s")
             }, to: workspace.appendingPathComponent("fmp4.mp4"))
+            mediaStart = await mediaStartDate(source: workspace.appendingPathComponent("fmp4.mp4"),
+                fallback: clock.date(for: segments[0]), requested: request.start)
             let mergeArguments = [
                 "-y", "-i", workspace.appendingPathComponent("fmp4.mp4").path
             ]
-                + codecArguments(for: request) + [output.path]
-            if request.shouldEncodeDownload {
-                try await runFFmpegWithEncodingProgress(
-                    mergeArguments,
-                    duration: request.duration,
-                    update: update
-                )
-            } else {
-                await update(.init(status: "Merging…", progress: 1))
-                try await runFFmpeg(mergeArguments)
-            }
+                + ["-c", "copy"] + [output.path]
+            await update(.init(status: "Merging…", progress: 1))
+            try await mergeRequestedClip(mergeArguments, request: request, mediaStart: mediaStart, output: output, update: update)
+            rangeWasEncoded = request.shouldEncodeDownload
         } else {
             await update(.init(status: "Checking stream…", progress: 0))
             let playlist = try await parseHLSPlaylist(sourceURL)
             let hlsSegments = Array(try segmentRange(start: request.start, duration: request.duration,
                 referenceStart: playlist.referenceStart, referenceSegment: playlist.referenceSegment, segmentDuration: playlist.segmentDuration))
+            clock = StreamSegmentClock(referenceStart: playlist.referenceStart, referenceSegment: playlist.referenceSegment, segmentDuration: playlist.segmentDuration)
+            try clock.save(in: workspace)
             let startHLSegment = hlsSegments[0]
+            mediaStart = clock.date(for: startHLSegment)
             output = outputURL(
                 for: request,
                 firstSegment: startHLSegment,
@@ -1492,20 +1659,16 @@ enum DownloadEngine {
                 let mergeArguments = [
                     "-y", "-f", "concat", "-safe", "0", "-i", workspace.appendingPathComponent("list.txt").path
                 ]
-                    + codecArguments(for: request) + [output.path]
-                if request.shouldEncodeDownload {
-                    try await runFFmpegWithEncodingProgress(
-                        mergeArguments,
-                        duration: request.duration,
-                        update: update
-                    )
-                } else {
-                    await update(.init(status: "Merging…", progress: 1))
-                    try await runFFmpeg(mergeArguments)
-                }
+                    + ["-c", "copy"] + [output.path]
+                await update(.init(status: "Merging…", progress: 1))
+                try await mergeRequestedClip(mergeArguments, request: request, mediaStart: mediaStart, output: output, update: update)
+                rangeWasEncoded = request.shouldEncodeDownload
             }
         }
 
+        if !rangeWasEncoded {
+            try await finishRequestedRange(source: output, request: request, mediaStart: mediaStart, update: update)
+        }
         return output
     }
 
@@ -1523,7 +1686,8 @@ enum DownloadEngine {
             workspace: incomplete.workspace,
             segments: Array(available),
             request: incomplete.request,
-            output: incomplete.output
+            output: incomplete.output,
+            update: update
         )
         discard(incomplete)
         return incomplete.output
@@ -1640,7 +1804,8 @@ enum DownloadEngine {
             workspace: incomplete.workspace,
             segments: segmentsToFinish,
             request: incomplete.request,
-            output: incomplete.output
+            output: incomplete.output,
+            update: update
         )
         discard(incomplete)
         return incomplete.output
@@ -1697,8 +1862,11 @@ enum DownloadEngine {
         workspace: URL,
         segments: [Int],
         request: DownloadRequest,
-        output: URL
+        output: URL,
+        update: @escaping @Sendable (DownloadUpdate) async -> Void
     ) async throws {
+        let arguments: [String]
+        let source: URL
         switch kind {
         case .mpd:
             try concatenate([workspace.appendingPathComponent("video.init")] + segments.map {
@@ -1707,31 +1875,29 @@ enum DownloadEngine {
             try concatenate([workspace.appendingPathComponent("audio.init")] + segments.map {
                 workspace.appendingPathComponent("a_\($0).m4s")
             }, to: workspace.appendingPathComponent("audio.mp4"))
-            try await runFFmpeg([
-                "-y", "-i", workspace.appendingPathComponent("video.mp4").path,
-                "-i", workspace.appendingPathComponent("audio.mp4").path
-            ] + codecArguments(for: request) + [output.path])
+            source = workspace.appendingPathComponent("video.mp4")
+            arguments = ["-y", "-i", source.path, "-i", workspace.appendingPathComponent("audio.mp4").path, "-c", "copy", output.path]
         case .fmp4:
             try concatenate([workspace.appendingPathComponent("fmp4.init")] + segments.map {
                 workspace.appendingPathComponent("f_\($0).m4s")
             }, to: workspace.appendingPathComponent("fmp4.mp4"))
-            try await runFFmpeg([
-                "-y", "-i", workspace.appendingPathComponent("fmp4.mp4").path
-            ] + codecArguments(for: request) + [output.path])
+            source = workspace.appendingPathComponent("fmp4.mp4")
+            arguments = ["-y", "-i", source.path, "-c", "copy", output.path]
         case .transportStream:
-            let listing = segments.map { "file '\(workspace.appendingPathComponent("\($0).ts").path)'" }
-                .joined(separator: "\n")
-            try listing.write(to: workspace.appendingPathComponent("list.txt"), atomically: true, encoding: .utf8)
-            if request.stream.category == .radio {
-                try await runFFmpeg([
-                    "-y", "-f", "concat", "-safe", "0", "-i", workspace.appendingPathComponent("list.txt").path,
-                    "-map", "0:a:0", "-vn", "-c:a", "copy", "-bsf:a", "aac_adtstoasc", output.path
-                ])
-            } else {
-                try await runFFmpeg([
-                    "-y", "-f", "concat", "-safe", "0", "-i", workspace.appendingPathComponent("list.txt").path
-                ] + codecArguments(for: request) + [output.path])
-            }
+            let listing = segments.map { "file '\(workspace.appendingPathComponent("\($0).ts").path)'" }.joined(separator: "\n")
+            let list = workspace.appendingPathComponent("list.txt")
+            try listing.write(to: list, atomically: true, encoding: .utf8)
+            source = workspace.appendingPathComponent("\(segments[0]).ts")
+            let inputs = ["-y", "-f", "concat", "-safe", "0", "-i", list.path]
+            arguments = inputs + (request.stream.category == .radio
+                ? ["-map", "0:a:0", "-vn", "-c:a", "copy", "-bsf:a", "aac_adtstoasc"] : ["-c", "copy"]) + [output.path]
+        }
+        let clock = StreamSegmentClock.load(in: workspace)
+        let fallback = clock?.date(for: segments[0]) ?? request.start
+        let start = await mediaStartDate(source: source, fallback: fallback, requested: request.start)
+        try await mergeRequestedClip(arguments, request: request, mediaStart: start, output: output, update: update)
+        if !request.shouldEncodeDownload {
+            try await finishRequestedRange(source: output, request: request, mediaStart: start, update: update)
         }
     }
 
@@ -1981,9 +2147,58 @@ enum DownloadEngine {
         }
     }
 
-    private static func codecArguments(for request: DownloadRequest) -> [String] {
-        guard request.shouldEncodeDownload else { return ["-c", "copy"] }
-        return (request.encodingConfiguration ?? .defaults).videoArguments()
+    static func mediaStartDate(source: URL, fallback: Date, requested: Date) async -> Date {
+        if let seconds = FragmentMediaTiming.firstPresentationTime(in: source),
+           seconds.isFinite, abs(seconds - requested.timeIntervalSince1970) < 86_400 {
+            return Date(timeIntervalSince1970: seconds)
+        }
+        let asset = AVURLAsset(url: source, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        do {
+            let videos = try await asset.loadTracks(withMediaType: .video)
+            let track: AVAssetTrack?
+            if let video = videos.first { track = video }
+            else { track = try await asset.loadTracks(withMediaType: .audio).first }
+            if let track {
+                let seconds = try await track.load(.timeRange).start.seconds
+                if seconds.isFinite, abs(seconds - requested.timeIntervalSince1970) < 86_400 {
+                    return Date(timeIntervalSince1970: seconds)
+                }
+            }
+        } catch {}
+        return fallback
+    }
+
+    static func mergeRequestedClip(_ arguments: [String], request: DownloadRequest, mediaStart: Date, output: URL,
+                                   update: @escaping @Sendable (DownloadUpdate) async -> Void) async throws {
+        guard request.shouldEncodeDownload else { try await runFFmpeg(arguments); return }
+        let start = max(0, request.start.timeIntervalSince(mediaStart))
+        let duration = request.end.timeIntervalSince(max(mediaStart, request.start))
+        guard duration > 0, arguments.suffix(3) == ["-c", "copy", output.path] else { throw DownloadError.invalidStream }
+        let timestamp: (Double) -> String = { String(format: "%.9f", locale: Locale(identifier: "en_US_POSIX"), $0) }
+        let encoding = request.encodingConfiguration ?? .defaults
+        let encoded = Array(arguments.dropLast(3)) + ["-ss", timestamp(start)]
+            + encoding.videoArguments() + ["-fps_mode", "passthrough", "-movflags", "+faststart", output.path]
+        try await MediaProcess.runFFmpegWithProgress(arguments: encoded, duration: duration) { progress in
+            await update(.init(status: "Encoding…", progress: progress))
+        }
+    }
+
+    static func finishRequestedRange(source: URL, request: DownloadRequest, mediaStart: Date,
+                                     update: @escaping @Sendable (DownloadUpdate) async -> Void) async throws {
+        try Task.checkCancellation()
+        let asset = AVURLAsset(url: source, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let duration = try await asset.load(.duration).seconds
+        let start = max(0, request.start.timeIntervalSince(mediaStart))
+        guard duration.isFinite, duration > start, request.end > mediaStart else {
+            throw DownloadError.processFailed("The downloaded footage does not overlap the requested period.")
+        }
+        let encoding = request.shouldEncodeDownload ? request.encodingConfiguration ?? .defaults : nil
+        if encoding != nil || start > 0.000_001 {
+            await update(.init(status: encoding == nil ? "Trimming to requested time…" : "Encoding…", progress: encoding == nil ? 1 : 0))
+            _ = try await MediaTrimmer.export(source: source, selection: .init(start: start, end: duration), encoding: encoding) { progress in
+                await update(.init(status: "Encoding…", progress: progress))
+            }
+        }
     }
 
     private static func segmentStarting(atOrBefore date: Date) -> Int {
@@ -1992,18 +2207,6 @@ enum DownloadEngine {
 
     private static func runFFmpeg(_ arguments: [String]) async throws {
         try await MediaProcess.run(executable: MediaProcess.ffmpegExecutable(), arguments: ["-nostdin"] + arguments)
-    }
-
-    private static func runFFmpegWithEncodingProgress(
-        _ arguments: [String],
-        duration: Int,
-        update: @escaping @Sendable (DownloadUpdate) async -> Void
-    ) async throws {
-        try await MediaProcess.runFFmpegWithProgress(arguments: arguments, duration: Double(max(duration, 1))) { progress in
-            let percentage = Int((progress * 100).rounded(.down))
-            await update(.init(status: "Encoding… \(percentage)%", progress: progress))
-        }
-        await update(.init(status: "Encoding… 100%", progress: 1))
     }
 
     private static func outputURL(
@@ -2073,8 +2276,8 @@ enum DownloadEngine {
 
     static func segmentRange(start: Date, duration: Int, referenceStart: Date, referenceSegment: Int, segmentDuration: Double) throws -> ClosedRange<Int> {
         guard segmentDuration.isFinite, segmentDuration > 0, duration > 0 else { throw DownloadError.invalidStream }
-        let firstOffset = floor(start.timeIntervalSince(referenceStart) / segmentDuration)
-        let lastOffset = ceil(start.addingTimeInterval(Double(duration)).timeIntervalSince(referenceStart) / segmentDuration) - 1
+        let firstOffset = floor(start.timeIntervalSince(referenceStart) / segmentDuration + 0.000_001)
+        let lastOffset = ceil(start.addingTimeInterval(Double(duration)).timeIntervalSince(referenceStart) / segmentDuration - 0.000_001) - 1
         guard let first = Int(exactly: firstOffset), let last = Int(exactly: lastOffset) else { throw DownloadError.invalidStream }
         let lower = referenceSegment.addingReportingOverflow(first)
         let upper = referenceSegment.addingReportingOverflow(last)
@@ -2084,7 +2287,7 @@ enum DownloadEngine {
         return lower.partialValue...upper.partialValue
     }
 
-    private static func segmentURL(_ template: URL, number: Int) throws -> URL {
+    static func segmentURL(_ template: URL, number: Int) throws -> URL {
         let string = fillSegmentTemplate(template.absoluteString, number: number)
         guard let url = URL(string: string) else { throw DownloadError.invalidStream }
         return url
@@ -2105,10 +2308,21 @@ enum DownloadEngine {
         return result
     }
 
+    static func manifestData(for request: URLRequest,
+                             fetch: @Sendable (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) }) async throws -> (Data, URL) {
+        try Task.checkCancellation()
+        let (data, response) = try await fetch(request)
+        try Task.checkCancellation()
+        guard let requestedURL = request.url, let http = response as? HTTPURLResponse else { throw DownloadError.invalidStream }
+        let finalURL = http.url ?? requestedURL
+        guard (200..<300).contains(http.statusCode) else { throw DownloadError.httpStatus(http.statusCode, finalURL) }
+        return (data, finalURL)
+    }
+
     private static func parseFMP4Playlist(_ url: URL) async throws -> SegmentTemplate {
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (data, _) = try await URLSession.shared.data(for: request)
+        let (data, finalURL) = try await manifestData(for: request)
         let text = String(decoding: data, as: UTF8.self)
         guard let mapLine = text.split(separator: "\n").first(where: { $0.hasPrefix("#EXT-X-MAP") }),
               let mapPath = capture(#"URI=[\"']([^\"']+)[\"']"#, in: String(mapLine)) else {
@@ -2125,13 +2339,20 @@ enum DownloadEngine {
         }
         var template = media
         template.replaceSubrange(range, with: "$Number$")
-        let base = url.deletingLastPathComponent()
+        let base = finalURL.deletingLastPathComponent()
         guard let initialization = URL(string: mapPath, relativeTo: base)?.absoluteURL,
               let mediaURL = URL(string: template, relativeTo: base)?.absoluteURL else { throw DownloadError.invalidStream }
-        return SegmentTemplate(
-            initialization: initialization,
-            media: mediaURL
-        )
+        let clock: StreamSegmentClock
+        if text.contains("#EXT-X-PROGRAM-DATE-TIME:") {
+            let playlist = try parseHLSMediaPlaylist(text, sourceURL: finalURL)
+            clock = StreamSegmentClock(referenceStart: playlist.referenceStart, referenceSegment: playlist.referenceSegment,
+                segmentDuration: playlist.segmentDuration)
+        } else {
+            let duration = text.split(separator: "\n").first(where: { $0.hasPrefix("#EXTINF:") })
+                .flatMap { Double($0.dropFirst("#EXTINF:".count).split(separator: ",").first ?? "") } ?? segmentDuration
+            clock = StreamSegmentClock(referenceStart: Date(timeIntervalSince1970: 0), referenceSegment: 1, segmentDuration: duration)
+        }
+        return SegmentTemplate(initialization: initialization, media: mediaURL, clock: clock)
     }
 
     private static func capture(_ pattern: String, in string: String) -> String? {
@@ -2146,8 +2367,8 @@ enum DownloadEngine {
     private static func parseMPD(_ url: URL) async throws -> MPDManifest {
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (data, _) = try await URLSession.shared.data(for: request)
-        let parser = MPDParser(baseURL: url.deletingLastPathComponent())
+        let (data, finalURL) = try await manifestData(for: request)
+        let parser = MPDParser(baseURL: finalURL.deletingLastPathComponent())
         let xml = XMLParser(data: data)
         xml.delegate = parser
         guard xml.parse() else {
@@ -2160,23 +2381,20 @@ enum DownloadEngine {
     }
 
     private static func selectVideo(from representations: [MPDRepresentation]) -> MPDRepresentation? {
-        let videos = representations.filter { $0.type == .video }
-        guard !videos.isEmpty else { return nil }
-        return videos.max(by: { $0.bandwidth < $1.bandwidth })
+        representations.filter { $0.type == .video }.max { $0.bandwidth < $1.bandwidth }
     }
 
     private static func selectAudio(from representations: [MPDRepresentation]) -> MPDRepresentation? {
-        let audios = representations.filter { $0.type == .audio }
-        guard !audios.isEmpty else { return nil }
-        return audios.max(by: { $0.bandwidth < $1.bandwidth })
+        representations.filter { $0.type == .audio }.max { $0.bandwidth < $1.bandwidth }
     }
 }
 
-private struct HLSPlaylist {
+struct HLSPlaylist {
     let media: URL
     let segmentDuration: Double
     let referenceSegment: Int
     let referenceStart: Date
+    let unavailable: [StreamViewerGap]
 }
 
 private extension DownloadEngine {
@@ -2186,68 +2404,25 @@ private extension DownloadEngine {
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("https://www.bbc.co.uk/", forHTTPHeaderField: "Referer")
         request.setValue("https://www.bbc.co.uk", forHTTPHeaderField: "Origin")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let response = response as? HTTPURLResponse, !(200..<300).contains(response.statusCode) {
-            throw DownloadError.httpStatus(response.statusCode, url)
-        }
+        let (data, finalURL) = try await manifestData(for: request)
         let lines = String(decoding: data, as: UTF8.self)
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
 
         if let variantIndex = lines.firstIndex(where: { $0.hasPrefix("#EXT-X-STREAM-INF") }) {
             guard let path = lines[(variantIndex + 1)...].first(where: { !$0.isEmpty && !$0.hasPrefix("#") }),
-                  let variantURL = URL(string: path, relativeTo: url.deletingLastPathComponent())?.absoluteURL else {
+                  let variantURL = URL(string: path, relativeTo: finalURL.deletingLastPathComponent())?.absoluteURL else {
                 throw DownloadError.processFailed("This HLS stream does not provide a usable media playlist.")
             }
             return try await parseHLSPlaylist(variantURL, depth: depth + 1)
         }
 
-        var mediaSequence = 0
-        var pendingDuration: Double?
-        var pendingStart: Date?
-        var runningStart: Date?
-        var segments: [(url: URL, duration: Double, sequence: Int, start: Date?)] = []
-        let dateFormatter = ISO8601DateFormatter()
-
-        for line in lines {
-            if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
-                mediaSequence = Int(line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)) ?? 0
-            } else if line.hasPrefix("#EXTINF:") {
-                let value = line.dropFirst("#EXTINF:".count).split(separator: ",", maxSplits: 1).first ?? ""
-                pendingDuration = Double(value)
-            } else if line.hasPrefix("#EXT-X-PROGRAM-DATE-TIME:") {
-                let value = String(line.dropFirst("#EXT-X-PROGRAM-DATE-TIME:".count))
-                pendingStart = dateFormatter.date(from: value)
-            } else if !line.isEmpty && !line.hasPrefix("#") {
-                guard let segmentURL = URL(string: line, relativeTo: url.deletingLastPathComponent())?.absoluteURL else { continue }
-                let duration = pendingDuration ?? 6.4
-                guard duration.isFinite, duration > 0, mediaSequence >= 0,
-                      mediaSequence <= Int.max - segments.count else { throw DownloadError.invalidStream }
-                let start = pendingStart ?? runningStart
-                segments.append((segmentURL, duration, mediaSequence + segments.count, start))
-                if let start {
-                    runningStart = start.addingTimeInterval(duration)
-                }
-                pendingDuration = nil
-                pendingStart = nil
-            }
-        }
-
-        guard let last = segments.last,
-              let templated = numberedHLSTemplate(for: last.url, fallback: last.sequence) else {
-            throw DownloadError.processFailed("This HLS playlist does not expose numbered transport-stream segments.")
-        }
-        return HLSPlaylist(
-            media: templated.template,
-            segmentDuration: last.duration,
-            referenceSegment: templated.number,
-            referenceStart: last.start ?? Date().addingTimeInterval(-last.duration)
-        )
+        return try parseHLSMediaPlaylist(String(decoding: data, as: UTF8.self), sourceURL: finalURL)
     }
 
     static func numberedHLSTemplate(for url: URL, fallback: Int) -> (template: URL, number: Int)? {
         let source = url.absoluteString
-        let pattern = #"(?:-|/)(\d+)(?=\.ts(?:[?#]|$))"#
+        let pattern = #"(?:-|/)(\d+)(?=\.(?:ts|m4s)(?:[?#]|$))"#
         let regex = try! NSRegularExpression(pattern: pattern)
         let range = NSRange(source.startIndex..., in: source)
         guard let match = regex.matches(in: source, range: range).last,
@@ -2265,6 +2440,7 @@ private extension DownloadEngine {
 private struct SegmentTemplate {
     let initialization: URL
     let media: URL
+    let clock: StreamSegmentClock
 }
 
 private struct MPDMediaFile: Sendable {
@@ -2273,12 +2449,12 @@ private struct MPDMediaFile: Sendable {
     let output: URL
 }
 
-private struct MPDManifest {
+struct MPDManifest {
     let representations: [MPDRepresentation]
     let availabilityStartTime: Date?
 }
 
-private struct MPDRepresentation {
+struct MPDRepresentation {
     enum MediaType { case audio, video }
     let type: MediaType
     let bandwidth: Int
@@ -2286,9 +2462,10 @@ private struct MPDRepresentation {
     let media: URL
     let segmentDuration: Double?
     let startNumber: Int
+    let presentationTimeOffset: Double?
 }
 
-private final class MPDParser: NSObject, XMLParserDelegate {
+final class MPDParser: NSObject, XMLParserDelegate {
     private struct Adaptation {
         var contentType = ""
         var mimeType = ""
@@ -2308,6 +2485,7 @@ private final class MPDParser: NSObject, XMLParserDelegate {
         let duration: Int?
         let timescale: Int
         let startNumber: Int
+        let presentationTimeOffset: Double?
     }
 
     private let sourceURL: URL
@@ -2361,7 +2539,8 @@ private final class MPDParser: NSObject, XMLParserDelegate {
                 media: media,
                 duration: Int(attributeDict["duration"] ?? ""),
                 timescale: Int(attributeDict["timescale"] ?? "1") ?? 1,
-                startNumber: Int(attributeDict["startNumber"] ?? "1") ?? 1
+                startNumber: Int(attributeDict["startNumber"] ?? "1") ?? 1,
+                presentationTimeOffset: Double(attributeDict["presentationTimeOffset"] ?? "")
             )
             if representation != nil {
                 representation?.template = template
@@ -2420,7 +2599,8 @@ private final class MPDParser: NSObject, XMLParserDelegate {
                 initialization: initializationURL,
                 media: mediaURL,
                 segmentDuration: segmentDuration,
-                startNumber: template.startNumber
+                startNumber: template.startNumber,
+                presentationTimeOffset: template.presentationTimeOffset.map { $0 / Double(template.timescale) }
             ))
             self.representation = nil
         case "AdaptationSet":
@@ -2429,4 +2609,69 @@ private final class MPDParser: NSObject, XMLParserDelegate {
             break
         }
     }
+}
+
+extension DownloadEngine {
+    static func parseHLSMediaPlaylist(_ text: String, sourceURL: URL, now: Date = Date()) throws -> HLSPlaylist {
+        let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var mediaSequence = 0
+        var pendingDuration: Double?
+        var pendingStart: Date?
+        var runningStart: Date?
+        var segments: [(url: URL, duration: Double, sequence: Int, start: Date?, gap: Bool)] = []
+        var pendingGap = false
+        let dateFormatter = ISO8601DateFormatter()
+        let fractionalDateFormatter = ISO8601DateFormatter()
+        fractionalDateFormatter.formatOptions.insert(.withFractionalSeconds)
+
+        for line in lines {
+            if line == "#EXT-X-GAP" {
+                pendingGap = true
+            } else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+                mediaSequence = Int(line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)) ?? 0
+            } else if line.hasPrefix("#EXTINF:") {
+                let value = line.dropFirst("#EXTINF:".count).split(separator: ",", maxSplits: 1).first ?? ""
+                pendingDuration = Double(value)
+            } else if line.hasPrefix("#EXT-X-PROGRAM-DATE-TIME:") {
+                let value = String(line.dropFirst("#EXT-X-PROGRAM-DATE-TIME:".count))
+                pendingStart = dateFormatter.date(from: value) ?? fractionalDateFormatter.date(from: value)
+            } else if !line.isEmpty && !line.hasPrefix("#") {
+                guard let segmentURL = URL(string: line, relativeTo: sourceURL.deletingLastPathComponent())?.absoluteURL else { continue }
+                let duration = pendingDuration ?? 6.4
+                guard duration.isFinite, duration > 0, mediaSequence >= 0,
+                      mediaSequence <= Int.max - segments.count else { throw DownloadError.invalidStream }
+                let start = pendingStart ?? runningStart
+                segments.append((segmentURL, duration, mediaSequence + segments.count, start, pendingGap))
+                if let start {
+                    runningStart = start.addingTimeInterval(duration)
+                }
+                pendingDuration = nil
+                pendingStart = nil
+                pendingGap = false
+            }
+        }
+
+        guard let last = segments.last,
+              let templated = numberedHLSTemplate(for: last.url, fallback: last.sequence) else {
+            throw DownloadError.processFailed("This HLS playlist does not expose numbered transport-stream segments.")
+        }
+        let referenceStart = last.start ?? now.addingTimeInterval(-last.duration)
+        var distanceToLast = segments.dropLast().reduce(0) { $0 + $1.duration }
+        var gaps: [StreamViewerGap] = []
+        for segment in segments {
+            if segment.gap {
+                let start = segment.start ?? referenceStart.addingTimeInterval(-distanceToLast)
+                gaps.append(StreamViewerGap(start: start, end: start.addingTimeInterval(segment.duration)))
+            }
+            distanceToLast -= segment.duration
+        }
+        return HLSPlaylist(
+            media: templated.template,
+            segmentDuration: last.duration,
+            referenceSegment: templated.number,
+            referenceStart: referenceStart,
+            unavailable: gaps
+        )
+    }
+
 }

@@ -4,6 +4,13 @@ import SwiftUI
 @MainActor
 class EditingWindow: NSWindow {
     var contentUndoManager: UndoManager?
+    var clearsTextFocusOnClickOutside = false
+
+    override func sendEvent(_ event: NSEvent) {
+        if clearsTextFocusOnClickOutside { clearTextFocusIfClickedOutside(event) }
+        super.sendEvent(event)
+    }
+
     override var undoManager: UndoManager? {
         if firstResponder is NSTextView || firstResponder is NSTextField { return super.undoManager }
         return contentUndoManager ?? super.undoManager
@@ -22,6 +29,22 @@ class EditingWindow: NSWindow {
             return undoManager?.canRedo == true
         }
         return super.validateMenuItem(menuItem)
+    }
+}
+
+extension NSWindow {
+    func clearTextFocusIfClickedOutside(_ event: NSEvent) {
+        guard event.type == .leftMouseDown, let contentView else { return }
+        let point = contentView.convert(event.locationInWindow, from: nil)
+        guard contentView.bounds.contains(point) else { return }
+        var hit = contentView.hitTest(point)
+        while let view = hit {
+            if view is NSTextField || view is NSTextView { return }
+            hit = view.superview
+        }
+        let editingField = (firstResponder as? NSTextView)?.delegate as? FocusTrackingTextField
+        guard editingField?.containsEditingAccessory(at: event.locationInWindow) != true else { return }
+        makeFirstResponder(nil)
     }
 }
 
@@ -113,6 +136,7 @@ private struct ChildWindow<WindowContent: View>: NSViewRepresentable {
     let contentSize: NSSize
     let showsWindowTitle: Bool
     let undoManager: UndoManager?
+    let clearsTextFocusOnClickOutside: Bool
     let windowContent: () -> WindowContent
 
     func makeCoordinator() -> Coordinator {
@@ -142,6 +166,7 @@ private struct ChildWindow<WindowContent: View>: NSViewRepresentable {
                 window.isReleasedWhenClosed = false
                 window.delegate = context.coordinator
                 window.contentUndoManager = undoManager
+                window.clearsTextFocusOnClickOutside = clearsTextFocusOnClickOutside
 
                 window.contentViewController = NSHostingController(rootView: windowContent())
                 window.appearance = NSApp.appearance
@@ -210,6 +235,7 @@ extension View {
         size: NSSize,
         showsWindowTitle: Bool = false,
         undoManager: UndoManager? = nil,
+        clearsTextFocusOnClickOutside: Bool = false,
         @ViewBuilder content: @escaping () -> WindowContent
     ) -> some View {
         background(
@@ -219,6 +245,7 @@ extension View {
                 contentSize: size,
                 showsWindowTitle: showsWindowTitle,
                 undoManager: undoManager,
+                clearsTextFocusOnClickOutside: clearsTextFocusOnClickOutside,
                 windowContent: content
             )
             .frame(width: 0, height: 0)

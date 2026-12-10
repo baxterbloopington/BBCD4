@@ -387,12 +387,14 @@ private final class StreamOrganisationCell: NSTableCellView {
         for icon in [favourite, typeIcon] {
             icon.translatesAutoresizingMaskIntoConstraints = false
             icon.imageScaling = .scaleProportionallyDown
-            NSLayoutConstraint.activate([icon.widthAnchor.constraint(equalToConstant: 18), icon.heightAnchor.constraint(equalToConstant: 18)])
+            NSLayoutConstraint.activate([icon.widthAnchor.constraint(equalToConstant: icon === typeIcon ? 32 : 18), icon.heightAnchor.constraint(equalToConstant: 18)])
         }
         spinner.style = .spinning
         spinner.controlSize = .mini
         spinner.isDisplayedWhenStopped = false
         count.font = .systemFont(ofSize: 11)
+        count.alignment = .center
+        count.widthAnchor.constraint(equalTo: typeIcon.widthAnchor).isActive = true
         count.setContentCompressionResistancePriority(.required, for: .horizontal)
         count.setContentHuggingPriority(.required, for: .horizontal)
         leadingInset = leading.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4)
@@ -843,7 +845,7 @@ struct StreamManagementView: View {
                 .padding(.leading, SettingsLayout.horizontalInset)
                 .padding(.trailing, SettingsLayout.horizontalInset + SettingsLayout.scrollbarReserve)
             }
-            .padding(.top, SettingsLayout.horizontalInset)
+            .padding(.top, ControlMetrics.windowTopInset)
             .padding(.bottom, 10)
             .zIndex(1)
             StreamOrganisationList(

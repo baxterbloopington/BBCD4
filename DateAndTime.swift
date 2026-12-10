@@ -264,7 +264,7 @@ final class TimeOptionsStore: ObservableObject {
         save()
     }
 
-    static func scrollTarget(from value: String, options: [String], step: Int) -> String? {
+    nonisolated static func scrollTarget(from value: String, options: [String], step: Int) -> String? {
         guard !options.isEmpty, step != 0, let current = try? validated(value) else { return nil }
         if let index = options.firstIndex(of: current) {
             let next = min(max(index + step.signum(), 0), options.count - 1)
@@ -292,12 +292,14 @@ final class TimeOptionsStore: ObservableObject {
     private static func normalised(_ values: [String]) -> [String] {
         var seen = Set<String>()
         let valid = values.compactMap { try? validated($0) }.filter { seen.insert($0).inserted }
-        return valid.isEmpty ? defaultOptions : valid
+        // An empty saved list is intentional; a nonempty list with no valid entries needs recovery.
+        return !values.isEmpty && valid.isEmpty ? defaultOptions : valid
     }
 
-    static func validated(_ value: String) throws -> String {
-        let pieces = value.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+    nonisolated static func validated(_ value: String) throws -> String {
+        let pieces = value.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":", omittingEmptySubsequences: false)
         guard pieces.count == 2 || pieces.count == 3,
+              pieces.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }),
               let hour = Int(pieces[0]), (0...23).contains(hour),
               let minute = Int(pieces[1]), (0...59).contains(minute) else {
             throw TimeOptionError.invalidTime
